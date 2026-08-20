@@ -3,9 +3,12 @@
 
 #include "DolphinQt/Settings/TriforcePane.h"
 
+#include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
+#include <QLabel>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
@@ -16,11 +19,17 @@
 #include "Common/Logging/Log.h"
 
 #include "Core/Config/MainSettings.h"
+#include "Core/Core.h"
 #include "Core/HW/DVD/AMMediaboard.h"
+#include "Core/System.h"
 
+#include "DolphinQt/Config/ConfigControls/ConfigBool.h"
+#include "DolphinQt/Config/ConfigControls/ConfigInteger.h"
+#include "DolphinQt/Config/ConfigControls/ConfigText.h"
 #include "DolphinQt/Config/Mapping/MappingWindow.h"
 #include "DolphinQt/QtUtils/NonDefaultQPushButton.h"
 #include "DolphinQt/QtUtils/QtUtils.h"
+#include "DolphinQt/Settings.h"
 
 namespace
 {
@@ -49,6 +58,59 @@ private:
 TriforcePane::TriforcePane()
 {
   auto* const main_layout = new QVBoxLayout{this};
+
+  auto* const sanwa_group = new QGroupBox{tr("SANWA Physical Card Reader")};
+  auto* const sanwa_layout = new QVBoxLayout{sanwa_group};
+
+  m_use_sanwa_serial = new ConfigBool{tr("Use direct serial physical card reader"),
+                                      Config::MAIN_TRIFORCE_USE_SANWA_SERIAL};
+  m_sanwa_allow_write = new ConfigBool{tr("Allow writing to physical cards"),
+                                       Config::MAIN_TRIFORCE_SANWA_ALLOW_WRITE};
+  m_sanwa_allow_print = new ConfigBool{tr("Allow printing to physical cards"),
+                                       Config::MAIN_TRIFORCE_SANWA_ALLOW_PRINT};
+  m_sanwa_serial_port = new ConfigText{Config::MAIN_TRIFORCE_SANWA_SERIAL_PORT};
+  m_sanwa_baud_rate =
+      new ConfigInteger{1200, 115200, Config::MAIN_TRIFORCE_SANWA_BAUD_RATE, 1200};
+  m_sanwa_timeout_ms =
+      new ConfigInteger{100, 120000, Config::MAIN_TRIFORCE_SANWA_TIMEOUT_MS, 100};
+  m_sanwa_use_physical_dispenser = new ConfigBool{
+      tr("Use physical card dispenser"), Config::MAIN_TRIFORCE_SANWA_USE_PHYSICAL_DISPENSER};
+
+  const QString stopped_only_tooltip =
+      tr("This setting can only be changed while emulation is stopped.");
+  m_use_sanwa_serial->SetDescription(stopped_only_tooltip);
+  m_sanwa_allow_write->SetDescription(stopped_only_tooltip);
+  m_sanwa_allow_print->SetDescription(stopped_only_tooltip);
+  m_sanwa_serial_port->setToolTip(stopped_only_tooltip);
+  m_sanwa_baud_rate->SetDescription(stopped_only_tooltip);
+  m_sanwa_timeout_ms->SetDescription(stopped_only_tooltip);
+  m_sanwa_use_physical_dispenser->SetDescription(stopped_only_tooltip);
+
+  auto* const serial_form = new QFormLayout;
+  serial_form->addRow(tr("Serial port:"), m_sanwa_serial_port);
+  serial_form->addRow(tr("Baud rate:"), m_sanwa_baud_rate);
+  serial_form->addRow(tr("Timeout (ms):"), m_sanwa_timeout_ms);
+
+  auto* const sanwa_description = new QLabel{
+      tr("Direct serial communication uses 8 data bits, even parity, and 1 stop bit.<br>"
+         "When physical dispenser control is unavailable, insert a blank card manually.<br><br>"
+         "SANWA card reader settings cannot be changed while emulation is running.")};
+  sanwa_description->setWordWrap(true);
+
+  sanwa_layout->addWidget(m_use_sanwa_serial);
+  sanwa_layout->addLayout(serial_form);
+  sanwa_layout->addWidget(m_sanwa_allow_write);
+  sanwa_layout->addWidget(m_sanwa_allow_print);
+  sanwa_layout->addWidget(m_sanwa_use_physical_dispenser);
+  sanwa_layout->addWidget(sanwa_description);
+  main_layout->addWidget(sanwa_group);
+
+  connect(m_use_sanwa_serial, &QCheckBox::toggled, this, [this] {
+    UpdateSanwaSettings(Core::GetState(Core::System::GetInstance()));
+  });
+  connect(&Settings::Instance(), &Settings::EmulationStateChanged, this,
+          &TriforcePane::UpdateSanwaSettings);
+  UpdateSanwaSettings(Core::GetState(Core::System::GetInstance()));
 
   auto* const controllers_group = new QGroupBox{tr("Controllers")};
   main_layout->addWidget(controllers_group);
@@ -80,6 +142,19 @@ TriforcePane::TriforcePane()
   });
 
   main_layout->addStretch(1);
+}
+
+void TriforcePane::UpdateSanwaSettings(Core::State state)
+{
+  const bool emulation_stopped = state == Core::State::Uninitialized;
+  const bool serial_enabled = emulation_stopped && m_use_sanwa_serial->isChecked();
+  m_use_sanwa_serial->setEnabled(emulation_stopped);
+  m_sanwa_serial_port->setEnabled(serial_enabled);
+  m_sanwa_baud_rate->setEnabled(serial_enabled);
+  m_sanwa_timeout_ms->setEnabled(serial_enabled);
+  m_sanwa_allow_write->setEnabled(serial_enabled);
+  m_sanwa_allow_print->setEnabled(serial_enabled);
+  m_sanwa_use_physical_dispenser->setEnabled(serial_enabled);
 }
 
 IPRedirectionsDialog::IPRedirectionsDialog(QWidget* parent) : QDialog{parent}

@@ -10,13 +10,17 @@
 #include <algorithm>
 #include <numeric>
 
-#include "Common/DirectIOFile.h"
+#include <fmt/format.h>
+
 #include "Common/FileUtil.h"
+#include "Common/IOFile.h"
 #include "Common/Lazy.h"
 #include "Common/Logging/Log.h"
 #include "Common/SmallVector.h"
 #include "Common/StringUtil.h"
 #include "Core/Core.h"
+#include "Core/HW/MagCard/FileCardBackend.h"
+#include "Core/HW/MagCard/SanwaSerialBackend.h"
 
 namespace
 {
@@ -93,6 +97,18 @@ static auto GetTrackIndicesForTrackType(Track track)
 MagneticCardReader::MagneticCardReader(MagneticCardReader::Settings* settings)
     : m_card_settings{settings}
 {
+  if (settings->use_sanwa_serial)
+  {
+    m_card_backend = std::make_unique<SanwaSerialBackend>(
+        settings->sanwa_serial_port, settings->sanwa_baud_rate, settings->sanwa_timeout_ms,
+        settings->sanwa_allow_write, settings->sanwa_allow_print);
+  }
+  else
+  {
+    m_card_backend =
+        std::make_unique<FileCardBackend>(settings->card_path + settings->card_name);
+    m_backend_init_state = BackendInitState::Ready;
+  }
 }
 
 MagneticCardReader::~MagneticCardReader()
@@ -106,8 +122,294 @@ MagneticCardReader::~MagneticCardReader()
   }
 }
 
+bool MagneticCardReader::EnsureBackendReady()
+{
+  if (m_backend_init_state == BackendInitState::Ready)
+    return true;
+  if (m_backend_init_state == BackendInitState::Failed)
+  {
+    SetPError(P::SYSTEM_ERR);
+    return false;
+  }
+
+  BackendResponse response;
+  const BackendResult result = m_card_backend->Initialize(&response);
+  if (result == BackendResult::Pending)
+  {
+    ApplyBackendStatus(response);
+    return false;
+  }
+  if (result == BackendResult::Error ||
+      (response.has_status && (response.p != u8(P::NO_ERR) || response.s != u8(S::NO_JOB))))
+  {
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Unable to open serial port or initialize reader");
+    Core::DisplayMessage("SANWA communication error", 5000);
+    m_backend_init_state = BackendInitState::Failed;
+    SetPError(P::SYSTEM_ERR);
+    return false;
+  }
+
+  ApplyBackendStatus(response);
+  m_backend_init_state = BackendInitState::Ready;
+  INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Reader initialized");
+  Core::DisplayMessage("SANWA connected", 4000);
+  return true;
+}
+
+bool MagneticCardReader::HandleBackendResult(BackendResult result,
+                                             const BackendResponse& response, P error)
+{
+  if (result == BackendResult::Pending)
+  {
+    ApplyBackendStatus(response);
+    return false;
+  }
+  if (result == BackendResult::Success)
+  {
+    ApplyBackendStatus(response);
+    return true;
+  }
+
+  ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Communication error ({})", response.result);
+  Core::DisplayMessage("SANWA communication error", 5000);
+  SetPError(error);
+  return false;
+}
+
+void MagneticCardReader::ApplyBackendStatus(const BackendResponse& response)
+{
+  if (!response.has_status)
+    return;
+
+  switch (response.r)
+  {
+  case 0x30:
+    m_status.r = R::NO_CARD;
+    break;
+  case 0x31:
+    m_status.r = R::READ_WRITE_HEAD;
+    break;
+  case 0x32:
+    m_status.r = R::THERMAL_HEAD;
+    break;
+  case 0x33:
+    m_status.r = R::DISPENSER_THERMAL;
+    break;
+  case 0x34:
+    m_status.r = R::ENTRY_SLOT;
+    break;
+  default:
+    WARN_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Unknown card position {:02x}", response.r);
+    break;
+  }
+  switch (response.p)
+  {
+  case u8(P::NO_ERR):
+  case u8(P::READ_ERR):
+  case u8(P::WRITE_ERR):
+  case u8(P::CARD_JAM):
+  case u8(P::MOTOR_ERR):
+  case u8(P::PRINT_ERR):
+  case u8(P::ILLEGAL_ERR):
+  case u8(P::BATTERY_ERR):
+  case u8(P::SYSTEM_ERR):
+  case u8(P::TRACK_1_READ_ERR):
+  case u8(P::TRACK_2_READ_ERR):
+  case u8(P::TRACK_3_READ_ERR):
+  case u8(P::TRACK_1_AND_2_READ_ERR):
+  case u8(P::TRACK_1_AND_3_READ_ERR):
+  case u8(P::TRACK_2_AND_3_READ_ERR):
+    m_status.p = static_cast<P>(response.p);
+    break;
+  default:
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Unknown P status {:02x}", response.p);
+    m_status.p = P::SYSTEM_ERR;
+    break;
+  }
+
+  switch (response.s)
+  {
+  case u8(S::NO_JOB):
+  case u8(S::ILLEGAL_COMMAND):
+  case u8(S::RUNNING_COMMAND):
+  case u8(S::WAITING_FOR_CARD):
+  case u8(S::DISPENSER_EMPTY):
+  case u8(S::NO_DISPENSER):
+  case u8(S::CARD_FULL):
+    m_status.s = static_cast<S>(response.s);
+    break;
+  default:
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Unknown S status {:02x}", response.s);
+    m_status.p = P::SYSTEM_ERR;
+    m_status.s = S::NO_JOB;
+    break;
+  }
+}
+
+bool MagneticCardReader::StoreBackendTrack(std::size_t track, const BackendResponse& response)
+{
+  if (track >= m_card_data.size() || response.payload.size() != TRACK_SIZE)
+  {
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "Card backend: Read returned {} bytes",
+                  response.payload.size());
+    return false;
+  }
+
+  m_card_data[track].emplace();
+  std::ranges::copy(response.payload, m_card_data[track]->begin());
+  DEBUG_LOG_FMT(SERIALINTERFACE_CARD, "Card backend: Track {} data:{}", track + 1,
+                HexDump(response.payload));
+  return true;
+}
+
+void MagneticCardReader::LogAndDumpPrintPacket(u8 command)
+{
+  if (!m_card_backend->IsPhysical())
+    return;
+
+  const char* name = "Unknown";
+  switch (command)
+  {
+  case 0x78:
+    name = "PrintSettings";
+    break;
+  case 0x7A:
+    name = "RegisterFont";
+    break;
+  case 0x7B:
+    name = "PrintImage";
+    break;
+  case 0x7C:
+    name = "PrintLine";
+    break;
+  case 0x7D:
+    name = "Erase";
+    break;
+  case 0x7E:
+    name = "PrintBarcode";
+    break;
+  default:
+    break;
+  }
+
+  INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: {} (command {:02X})", name, command);
+  INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: {} payload size = {}", name,
+               m_current_packet.size());
+  DEBUG_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: {} payload ={}", name,
+                HexDump(m_current_packet));
+
+  static u64 dump_sequence = 0;
+  const std::string dump_directory = m_card_settings->card_path + "CardPrintDumps/";
+  if (!File::CreateFullPath(dump_directory))
+  {
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Unable to create print dump directory: {}",
+                  dump_directory);
+    return;
+  }
+
+  std::string dump_path;
+  do
+  {
+    dump_path = fmt::format("{}cmd_{:02X}_{:06}.bin", dump_directory, command, dump_sequence++);
+  } while (File::Exists(dump_path));
+
+  File::IOFile dump_file(dump_path, "wb");
+  if (!dump_file.WriteBytes(m_current_packet.data(), m_current_packet.size()))
+  {
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Unable to save print payload: {}", dump_path);
+    return;
+  }
+  INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Saved raw print payload: {}", dump_path);
+}
+
+bool MagneticCardReader::HandlePhysicalPrintCommand(PrintCommand command, std::string_view name,
+                                                    bool modifies_card)
+{
+  if (!m_card_backend->IsPhysical())
+    return false;
+
+  if (!m_card_backend->IsPrintEnabled())
+  {
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Physical card printing disabled");
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: {} command skipped", name);
+    Core::DisplayMessage(m_physical_new_card ?
+                             "Magnetic data was written, but physical card printing is disabled." :
+                             "Physical card printing is disabled",
+                         5000);
+    m_status.SoftReset();
+    FinishCommand();
+    return true;
+  }
+
+  if (modifies_card && !IsCardPresent())
+  {
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: {} failed: no card present", name);
+    Core::DisplayMessage("Card printing failed", 4000);
+    SetPError(P::PRINT_ERR);
+    return true;
+  }
+
+  if (!m_backend_command_prepared)
+  {
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: {}", name);
+    if (modifies_card)
+    {
+      // MoveCard(R::THERMAL_HEAD);
+      Core::DisplayMessage(command == PrintCommand::Erase ?
+                               "Erasing magnetic card" :
+                               (m_physical_new_card ? "Printing new card" :
+                                                      "Printing magnetic card"),
+                           4000);
+    }
+    m_backend_command_prepared = true;
+  }
+
+  BackendResponse response;
+  const BackendResult result =
+      m_card_backend->ExecutePrintCommand(command, m_current_packet, &response);
+  m_backend_result_pending = result == BackendResult::Pending;
+  if (m_backend_result_pending && !m_async_print_completion_armed)
+  {
+    INFO_LOG_FMT(SERIALINTERFACE_CARD,
+                 "SANWA: Command {:02X} is still running; asynchronous completion armed",
+                 m_current_command);
+  }
+  m_async_print_completion_armed = m_backend_result_pending;
+  if (!HandleBackendResult(result, response, P::PRINT_ERR))
+  {
+    if (!IsRunningCommand())
+      Core::DisplayMessage("Card printing failed", 4000);
+    return true;
+  }
+
+  if (m_status.p != P::NO_ERR || m_status.s != S::NO_JOB)
+  {
+    ERROR_LOG_FMT(SERIALINTERFACE_CARD,
+                  "SANWA: {} failed with R/P/S={:02X}/{:02X}/{:02X}", name,
+                  GetPositionValue(), u8(m_status.p), u8(m_status.s));
+    Core::DisplayMessage("Card printing failed", 4000);
+    FinishCommand();
+    return true;
+  }
+
+  if (modifies_card)
+  {
+    // MoveCard(R::READ_WRITE_HEAD);
+    Core::DisplayMessage("Card printing completed", 3000);
+  }
+  INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Print completed");
+  FinishCommand();
+  return true;
+}
+
 void MagneticCardReader::Command_10_Initialize()
 {
+  if (m_card_backend->IsPhysical())
+  {
+    m_status.SoftReset();
+    FinishCommand();
+    return;
+  }
   EjectCard();
   m_status.SoftReset();
   FinishCommand();
@@ -115,6 +417,15 @@ void MagneticCardReader::Command_10_Initialize()
 
 void MagneticCardReader::Command_20_ReadStatus()
 {
+  if (m_card_backend->IsPhysical())
+  {
+    BackendResponse response;
+    if (!HandleBackendResult(m_card_backend->GetStatus(&response), response))
+      return;
+
+    FinishCommand();
+    return;
+  }
   m_status.SoftReset();
   FinishCommand();
 }
@@ -137,6 +448,79 @@ void MagneticCardReader::Command_33_ReadData()
   const auto mode = Mode(m_current_packet[0]);
   // const auto bit_mode = BitMode(m_current_packet[1]);
   const auto track = Track(m_current_packet[2]);
+
+  if (m_card_backend->IsPhysical())
+  {
+    if (mode == Mode::CardCapture)
+      INFO_LOG_FMT(SERIALINTERFACE_CARD, "Command_33_ReadData: SANWA CardCapture");
+    // return;
+
+    if (mode == Mode::CardCapture)
+    {
+      BackendResponse response;
+      const BackendResult result = m_card_backend->Capture(&response);
+      if (result == BackendResult::Pending)
+      {
+        ApplyBackendStatus(response);
+        m_status.s = S::WAITING_FOR_CARD;
+        INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Waiting for card");
+        if (!m_waiting_message_shown)
+        {
+          Core::DisplayMessage("Insert magnetic card", 4000);
+          m_waiting_message_shown = true;
+        }
+        return;
+      }
+      if (!HandleBackendResult(result, response, P::READ_ERR))
+        return;
+      if (m_status.p != P::NO_ERR)
+      {
+        SetPError(P::READ_ERR);
+        return;
+      }
+
+      // MoveCard(R::READ_WRITE_HEAD);
+      m_physical_new_card = false;
+      INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Card captured");
+      INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Read 69 bytes");
+      Core::DisplayMessage("Reading magnetic card", 3000);
+      FinishCommand();
+      return;
+    }
+
+    const auto track_indices = GetTrackIndicesForTrackType(track);
+    if (!IsCardLoaded() || track_indices.empty())
+    {
+      SetPError(P::ILLEGAL_ERR);
+      return;
+    }
+    if (m_backend_track_cursor >= track_indices.size())
+    {
+      FinishCommand();
+      return;
+    }
+
+    const std::size_t track_index = track_indices[m_backend_track_cursor];
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Reading track {}", track_index + 1);
+    BackendResponse response;
+    if (!HandleBackendResult(m_card_backend->ReadTrack(track_index, &response), response,
+                             P::READ_ERR))
+    {
+      return;
+    }
+    if (m_status.p != P::NO_ERR || !StoreBackendTrack(track_index, response))
+    {
+      SetPError(P::READ_ERR);
+      return;
+    }
+
+    AppendRange(&m_command_payload, *m_card_data[track_index]);
+    ++m_backend_track_cursor;
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Read 69 bytes");
+    if (m_backend_track_cursor >= track_indices.size())
+      FinishCommand();
+    return;
+  }
 
   switch (m_current_step)
   {
@@ -205,6 +589,37 @@ void MagneticCardReader::Command_33_ReadData()
 
 void MagneticCardReader::Command_35_GetData()
 {
+  if (m_card_backend->IsPhysical())
+  {
+    if (!IsCardLoaded())
+    {
+      SetPError(P::ILLEGAL_ERR);
+      return;
+    }
+    if (m_backend_track_cursor >= NUM_TRACKS)
+    {
+      FinishCommand();
+      return;
+    }
+
+    BackendResponse response;
+    if (!HandleBackendResult(m_card_backend->ReadTrack(m_backend_track_cursor, &response), response,
+                             P::READ_ERR))
+    {
+      return;
+    }
+    if (m_status.p != P::NO_ERR || !StoreBackendTrack(m_backend_track_cursor, response))
+    {
+      SetPError(P::READ_ERR);
+      return;
+    }
+    AppendRange(&m_command_payload, *m_card_data[m_backend_track_cursor]);
+    ++m_backend_track_cursor;
+    if (m_backend_track_cursor == NUM_TRACKS)
+      FinishCommand();
+    return;
+  }
+
   switch (m_current_step)
   {
   case 2:
@@ -237,6 +652,8 @@ void MagneticCardReader::Command_35_GetData()
 
 void MagneticCardReader::Command_40_Cancel()
 {
+  m_waiting_for_physical_blank_card = false;
+  m_card_backend->Cancel();
   m_status.SoftReset();
   FinishCommand();
 }
@@ -254,7 +671,7 @@ void MagneticCardReader::Command_53_WriteData()
     return;
   }
 
-  if (m_current_step < 2)
+  if (!m_card_backend->IsPhysical() && m_current_step < 2)
     return;
 
   const auto mode = Mode(m_current_packet[0]);
@@ -273,37 +690,114 @@ void MagneticCardReader::Command_53_WriteData()
     return;
   }
 
-  INFO_LOG_FMT(SERIALINTERFACE_CARD, "Command_53_WriteData: Writing {} track(s) to memory.",
-               track_indices.size());
-
-  for (auto track_index : track_indices)
+  if (!m_backend_command_prepared)
   {
-    auto& track_data = m_card_data[track_index];
-    track_data.emplace();
-    std::ranges::copy(payload.subspan(track_index * TRACK_SIZE, TRACK_SIZE), track_data->data());
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "Command_53_WriteData: Writing {} track(s) to memory.",
+                 track_indices.size());
+    for (std::size_t index = 0; index < track_indices.size(); ++index)
+    {
+      auto& track_data = m_card_data[track_indices[index]];
+      track_data.emplace();
+      std::ranges::copy(payload.subspan(index * TRACK_SIZE, TRACK_SIZE), track_data->data());
+    }
+    m_backend_command_prepared = true;
+  }
+
+  if (m_card_backend->IsPhysical())
+  {
+    if (!m_card_backend->IsWriteEnabled())
+    {
+      INFO_LOG_FMT(SERIALINTERFACE_CARD,
+                   "SANWA: Physical card write skipped because writing is disabled");
+      Core::DisplayMessage("Physical card is write-protected", 4000);
+      FinishCommand();
+      return;
+    }
+
+    if (!m_waiting_message_shown)
+    {
+      Core::DisplayMessage(m_physical_new_card ? "Writing new card" : "Writing magnetic card",
+                           4000);
+      m_waiting_message_shown = true;
+    }
+
+    const std::size_t track_index = track_indices[m_backend_track_cursor];
+    BackendResponse response;
+    if (!m_backend_verifying_write)
+    {
+      INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Writing track {}", track_index + 1);
+      if (!HandleBackendResult(
+              m_card_backend->WriteTrack(track_index, *m_card_data[track_index], &response),
+              response, P::WRITE_ERR))
+      {
+        return;
+      }
+      if (m_status.p != P::NO_ERR)
+      {
+        ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Write failed");
+        SetPError(P::WRITE_ERR);
+        return;
+      }
+      m_backend_verifying_write = true;
+      return;
+    }
+
+    if (!HandleBackendResult(m_card_backend->ReadTrack(track_index, &response), response,
+                             P::WRITE_ERR))
+    {
+      return;
+    }
+    if (m_status.p != P::NO_ERR || response.payload.size() != TRACK_SIZE ||
+        !std::ranges::equal(response.payload, *m_card_data[track_index]))
+    {
+      ERROR_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Write verification failed");
+      SetPError(P::WRITE_ERR);
+      return;
+    }
+
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Write verified");
+    ++m_backend_track_cursor;
+    m_backend_verifying_write = false;
+    if (m_backend_track_cursor == track_indices.size())
+    {
+      if (m_physical_new_card && !m_card_backend->IsPrintEnabled())
+      {
+        Core::DisplayMessage(
+            "Magnetic data was written, but physical card printing is disabled.", 6000);
+      }
+      FinishCommand();
+    }
+    return;
   }
 
   Core::DisplayMessage("Writing Magnetic Card", 4000);
-
   WriteCardFile();
-
   FinishCommand();
 }
 
 void MagneticCardReader::Command_78_PrintSettings()
 {
+  if (HandlePhysicalPrintCommand(PrintCommand::Settings, "Print settings", false))
+    return;
+
   m_status.SoftReset();
   FinishCommand();
 }
 
 void MagneticCardReader::Command_7A_RegisterFont()
 {
+  if (HandlePhysicalPrintCommand(PrintCommand::RegisterFont, "Registering font", false))
+    return;
+
   m_status.SoftReset();
   FinishCommand();
 }
 
 void MagneticCardReader::Command_7B_PrintImage()
 {
+  if (HandlePhysicalPrintCommand(PrintCommand::Image, "Printing image", true))
+    return;
+
   // TODO: Are these print functions supposed to succeed before the card is actually grabbed ?
   if (!IsCardPresent())
   {
@@ -321,6 +815,9 @@ void MagneticCardReader::Command_7C_PrintLine()
     SetPError(P::SYSTEM_ERR);
     return;
   }
+
+  if (HandlePhysicalPrintCommand(PrintCommand::Line, "Printing line", true))
+    return;
 
   switch (m_current_step)
   {
@@ -349,6 +846,18 @@ void MagneticCardReader::Command_7C_PrintLine()
 
 void MagneticCardReader::Command_7D_Erase()
 {
+  if (m_card_backend->IsPhysical())
+  {
+    INFO_LOG_FMT(SERIALINTERFACE_CARD,
+                 "SANWA: Physical erase is not supported; command skipped");
+    m_status.SoftReset();
+    FinishCommand();
+    return;
+  }
+
+  if (HandlePhysicalPrintCommand(PrintCommand::Erase, "Erasing card", true))
+    return;
+
   switch (m_current_step)
   {
   case 1:
@@ -372,6 +881,9 @@ void MagneticCardReader::Command_7D_Erase()
 
 void MagneticCardReader::Command_7E_PrintBarcode()
 {
+  if (HandlePhysicalPrintCommand(PrintCommand::Barcode, "Printing barcode", true))
+    return;
+
   switch (m_current_step)
   {
   case 2:
@@ -391,6 +903,36 @@ void MagneticCardReader::Command_7E_PrintBarcode()
 
 void MagneticCardReader::Command_80_EjectCard()
 {
+  if (m_card_backend->IsPhysical())
+  {
+    if (!m_backend_command_prepared)
+    {
+      INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Ejecting card");
+
+      if (!m_waiting_message_shown)
+      {
+        Core::DisplayMessage("Ejecting magnetic card", 3000);
+        m_waiting_message_shown = true;
+      }
+
+      m_backend_command_prepared = true;
+    }
+
+    BackendResponse response;
+    if (!HandleBackendResult(m_card_backend->Eject(&response), response))
+      return;
+
+    if (m_physical_new_card)
+      Core::DisplayMessage("New card completed", 4000);
+
+    m_physical_new_card = false;
+    ClearCardInMemory();
+    MoveCard(R::ENTRY_SLOT);
+    FinishCommand();
+    return;
+  }
+
+  // File/emulation backend keeps the old timing.
   if (m_current_step >= 3)
   {
     EjectCard();
@@ -400,25 +942,85 @@ void MagneticCardReader::Command_80_EjectCard()
 
 void MagneticCardReader::Command_A0_Clean()
 {
+  if (m_card_backend->IsPhysical())
+  {
+    BackendResponse response;
+    const BackendResult result = m_card_backend->Clean(&response);
+
+    if (result == BackendResult::Pending)
+    {
+      ApplyBackendStatus(response);
+
+      if (response.has_status &&
+          response.s == u8(S::WAITING_FOR_CARD))
+      {
+        if (!m_waiting_message_shown)
+        {
+          INFO_LOG_FMT(SERIALINTERFACE_CARD,
+                       "SANWA: Waiting for cleaning card");
+          Core::DisplayMessage("Insert cleaning card", 4000);
+          m_waiting_message_shown = true;
+        }
+      }
+      else if (response.has_status &&
+               response.s == u8(S::RUNNING_COMMAND))
+      {
+        if (!m_backend_command_prepared)
+        {
+          INFO_LOG_FMT(SERIALINTERFACE_CARD,
+                       "SANWA: Cleaning magnetic and thermal heads");
+          Core::DisplayMessage("Cleaning card reader", 4000);
+          m_backend_command_prepared = true;
+        }
+      }
+
+      return;
+    }
+
+    if (!HandleBackendResult(result, response, P::MOTOR_ERR))
+      return;
+
+    if (m_status.p != P::NO_ERR || m_status.s != S::NO_JOB)
+    {
+      SetPError(P::MOTOR_ERR);
+      return;
+    }
+
+    ClearCardInMemory();
+
+    INFO_LOG_FMT(SERIALINTERFACE_CARD,
+                 "SANWA: Cleaning completed");
+
+    Core::DisplayMessage(
+        "Cleaning completed. Remove cleaning card.", 5000);
+
+    FinishCommand();
+    return;
+  }
+
+
   switch (m_current_step)
   {
   case 2:
-    // TODO: How is this command supposed to behave if a card is already in the machine ?
-    if (!IsCardLoaded())
+    if (!IsCardPresent())
     {
-      NOTICE_LOG_FMT(SERIALINTERFACE_CARD, "Inserting cleaning card.");
-      Core::DisplayMessage("Inserting cleaning card", 4000);
-      MoveCard(R::THERMAL_HEAD);
+      m_status.s = S::WAITING_FOR_CARD;
+      --m_current_step;
     }
     break;
   case 3:
+    NOTICE_LOG_FMT(SERIALINTERFACE_CARD, "Cleaning magnetic and thermal heads.");
+    Core::DisplayMessage("Cleaning card reader", 4000);
+    MoveCard(R::THERMAL_HEAD);
+    break;
+  case 4:
     EjectCard();
     break;
   default:
     break;
   }
 
-  if (m_current_step >= 3)
+  if (m_current_step >= 4)
     FinishCommand();
 }
 
@@ -435,6 +1037,99 @@ void MagneticCardReader::Command_B0_DispenseCard()
   if (!m_current_packet.empty())
   {
     mode = Mode(m_current_packet[0]);
+  }
+
+  if (m_card_backend->IsPhysical())
+  {
+    if (m_current_step < 2)
+      return;
+
+    if (m_card_settings->sanwa_use_physical_dispenser &&
+        !m_card_backend->SupportsPhysicalDispenser() && !m_physical_dispenser_warning_shown)
+    {
+      WARN_LOG_FMT(SERIALINTERFACE_CARD,
+                   "SANWA: Physical dispenser was requested, but no verified dispenser wire "
+                   "protocol is available; using manual blank-card insertion");
+      m_physical_dispenser_warning_shown = true;
+    }
+
+    if (mode == Mode::CheckOnly)
+    {
+      if (m_current_step == 2)
+      {
+        INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: No physical card dispenser");
+        m_status.s = S::CARD_FULL;
+      }
+      else
+      {
+        FinishCommand();
+      }
+      return;
+    }
+
+    if (!m_card_backend->IsWriteEnabled())
+    {
+      ERROR_LOG_FMT(SERIALINTERFACE_CARD,
+                    "SANWA: Physical card writing is disabled for new card creation");
+      Core::DisplayMessage(
+          "Physical card writing is disabled. Enable it before starting the game to create a "
+          "new card.",
+          8000);
+      SetPError(P::WRITE_ERR);
+      return;
+    }
+
+    BackendResponse response;
+    const BackendResult result = m_card_backend->Capture(&response);
+
+    if (result == BackendResult::Pending)
+    {
+        m_waiting_for_physical_blank_card = true;
+
+        ApplyBackendStatus(response);
+
+        // Physical SANWA has no dispenser, but expose the normal
+        // dispenser-in-progress state to the game.
+        m_status.r = R::DISPENSER_THERMAL;
+        m_status.p = P::NO_ERR;
+        m_status.s = S::RUNNING_COMMAND;
+
+        INFO_LOG_FMT(
+            SERIALINTERFACE_CARD,
+            "SANWA: Waiting for blank card (virtual dispenser state)");
+
+        if (!m_waiting_message_shown)
+        {
+            Core::DisplayMessage(
+                "Insert a blank magnetic card",
+                10000);
+
+            m_waiting_message_shown = true;
+        }
+
+        return;
+    }
+
+    m_waiting_for_physical_blank_card = false;
+
+    if (!HandleBackendResult(result, response, P::READ_ERR))
+        return;
+
+    ClearCardInMemory();
+
+    if (response.payload.size() == TRACK_SIZE)
+        StoreBackendTrack(0, response);
+
+    m_status.p = P::NO_ERR;
+    MoveCard(R::READ_WRITE_HEAD);
+    m_physical_new_card = true;
+
+    INFO_LOG_FMT(
+        SERIALINTERFACE_CARD,
+        "SANWA: Blank card captured for new card creation");
+
+    FinishCommand();
+    return;
   }
 
   switch (m_current_step)
@@ -501,6 +1196,23 @@ void MagneticCardReader::Command_D0_ControlShutter()
 
 void MagneticCardReader::Command_F0_GetVersion()
 {
+  if (m_card_backend->IsPhysical())
+  {
+    BackendResponse response;
+    if (!HandleBackendResult(m_card_backend->GetVersion(&response), response))
+      return;
+    if (m_status.p != P::NO_ERR)
+    {
+      SetPError(P::SYSTEM_ERR);
+      return;
+    }
+    AppendRange(&m_command_payload, response.payload);
+    INFO_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Reader version {}",
+                 std::string_view{reinterpret_cast<const char*>(response.payload.data()),
+                                  response.payload.size()});
+    FinishCommand();
+    return;
+  }
   AppendRange(&m_command_payload, VERSION_STRING);
 
   m_status.SoftReset();
@@ -514,38 +1226,17 @@ void MagneticCardReader::ClearCardInMemory()
 
 void MagneticCardReader::ReadCardFile()
 {
-  NOTICE_LOG_FMT(SERIALINTERFACE_CARD, "Reading card data from: {}", m_card_settings->card_name);
-
   ClearCardInMemory();
+  BackendResponse response;
+  if (m_card_backend->Capture(&response) != BackendResult::Success)
+    return;
 
-  const std::string full_path = m_card_settings->card_path + m_card_settings->card_name;
-
-  File::DirectIOFile file{full_path, File::AccessMode::Read};
-
-  const auto file_size = file.GetSize();
-  const auto complete_track_count = file_size / TRACK_SIZE;
-  const auto excess_byte_count = file_size % TRACK_SIZE;
-
-  if (file_size == 0 || excess_byte_count != 0 || complete_track_count > NUM_TRACKS)
+  for (std::size_t track = 0; track < NUM_TRACKS; ++track)
   {
-    ERROR_LOG_FMT(SERIALINTERFACE_CARD, "ReadCardFile: Incorrect card file size: {}", file_size);
-  }
-
-  const auto tracks_to_read = std::min<u32>(complete_track_count, NUM_TRACKS);
-  for (u32 track_num = 0; track_num != tracks_to_read; ++track_num)
-  {
-    auto& track_data = m_card_data[track_num];
-    track_data.emplace();
-
-    if (!file.Read(*track_data))
-    {
-      ERROR_LOG_FMT(SERIALINTERFACE_CARD, "File read failed.");
-      track_data.reset();
+    response = {};
+    if (m_card_backend->ReadTrack(track, &response) != BackendResult::Success)
       break;
-    }
-
-    DEBUG_LOG_FMT(SERIALINTERFACE_CARD, "ReadCardFile: track:{} data:{}", track_num,
-                  HexDump(*track_data));
+    StoreBackendTrack(track, response);
   }
 }
 
@@ -555,12 +1246,7 @@ void MagneticCardReader::WriteCardFile()
   // Games expect to dispense their own blank cards, not have such cards inserted.
   // We only write files when the game itself writes, so this won't happen.
 
-  NOTICE_LOG_FMT(SERIALINTERFACE_CARD, "Writing card data to: {}", m_card_settings->card_name);
-
-  const auto full_path = m_card_settings->card_path + m_card_settings->card_name;
-
-  File::DirectIOFile file{full_path, File::AccessMode::Write};
-
+  m_card_backend->BeginWrite();
   for (std::size_t track_num = 0; track_num != m_card_data.size(); ++track_num)
   {
     const auto& track_data = m_card_data[track_num];
@@ -571,13 +1257,8 @@ void MagneticCardReader::WriteCardFile()
       continue;
     }
 
-    DEBUG_LOG_FMT(SERIALINTERFACE_CARD, "WriteCardFile: track:{} data:{}", track_num,
-                  HexDump(*track_data));
-
-    // FYI: Our simple file format assumes contiguously filled tracks.
-    // I don't think games ever just skip the 2nd track,
-    //  but we better write out every used tracks at the correct offset in case they do.
-    if (!file.OffsetWrite(track_num * TRACK_SIZE, *track_data))
+    BackendResponse response;
+    if (m_card_backend->WriteTrack(track_num, *track_data, &response) != BackendResult::Success)
     {
       ERROR_LOG_FMT(SERIALINTERFACE_CARD, "File write failed.");
     }
@@ -598,8 +1279,90 @@ void MagneticCardReader::SetSError(S error_code)
   FinishCommand();
 }
 
+void MagneticCardReader::PollAsyncPrintCompletion()
+{
+  if (!m_async_print_completion_armed)
+    return;
+  if (!IsRunningCommand())
+  {
+    m_async_print_completion_armed = false;
+    return;
+  }
+
+  m_backend_result_pending = false;
+  switch (m_current_command)
+  {
+  case 0x78:
+    Command_78_PrintSettings();
+    break;
+  case 0x7A:
+    Command_7A_RegisterFont();
+    break;
+  case 0x7B:
+    Command_7B_PrintImage();
+    break;
+  case 0x7C:
+    Command_7C_PrintLine();
+    break;
+  case 0x7D:
+    Command_7D_Erase();
+    break;
+  case 0x7E:
+    Command_7E_PrintBarcode();
+    break;
+  default:
+    m_async_print_completion_armed = false;
+    return;
+  }
+
+  if (m_backend_result_pending || IsRunningCommand())
+    return;
+
+  INFO_LOG_FMT(SERIALINTERFACE_CARD,
+               "SANWA: Sending asynchronous command {:02X} completion response to game "
+               "R/P/S={:02X}/{:02X}/{:02X}",
+               m_current_command, GetPositionValue(), u8(m_status.p), u8(m_status.s));
+  BuildPacket();
+  m_async_print_completion_armed = false;
+}
+
+void MagneticCardReader::PollPendingBlankCardCapture()
+{
+    if (!m_waiting_for_physical_blank_card ||
+        m_current_command != 0xB0 ||
+        !IsRunningCommand())
+    {
+        return;
+    }
+
+    Command_B0_DispenseCard();
+
+    if (IsRunningCommand())
+        return;
+
+    INFO_LOG_FMT(
+        SERIALINTERFACE_CARD,
+        "SANWA: B0 COMPLETE cmd={:02X} step={} R/P/S={:02X}/{:02X}/{:02X}",
+        m_current_command,
+        m_current_step,
+        GetPositionValue(),
+        u8(m_status.p),
+        u8(m_status.s));
+
+    // B0 was completed asynchronously while the game was paused.
+    // Send the completed B0 response immediately so the game can continue.
+    BuildPacket();
+
+    INFO_LOG_FMT(
+        SERIALINTERFACE_CARD,
+        "SANWA: Manual dispense completion response sent to game");
+}
+
 void MagneticCardReader::Update()
 {
+  PollPendingBlankCardCapture();
+
+  bool processed_enquiry = false;
   while (true)
   {
     const auto read = GetRxByteSpan();
@@ -609,6 +1372,7 @@ void MagneticCardReader::Update()
     const u8 first_byte = read.front();
     if (first_byte == ENQUIRY)
     {
+      processed_enquiry = true;
       // ENQUIRY
       // The host sends this regularly.
       // This triggers sending of the latest command buffer.
@@ -616,12 +1380,29 @@ void MagneticCardReader::Update()
 
       DEBUG_LOG_FMT(SERIALINTERFACE_CARD, "Process: ENQ");
 
+      INFO_LOG_FMT(
+    SERIALINTERFACE_CARD,
+    "CARD ENQ: cmd={:02X} running={} step={} R/P/S={:02X}/{:02X}/{:02X}",
+    m_current_command,
+    IsRunningCommand(),
+    m_current_step,
+    GetPositionValue(),
+    u8(m_status.p),
+    u8(m_status.s));
+
       // TODO: Get time from Core rather than assuming.
       const auto elapsed_time = std::chrono::milliseconds{50};
 
       StepStateMachine(elapsed_time);
       StepStatePerson(elapsed_time);
 
+      if (m_async_print_completion_armed)
+      {
+        INFO_LOG_FMT(SERIALINTERFACE_CARD,
+                     "SANWA: Replying to command {:02X} ENQ while physical operation is "
+                     "pending R/P/S={:02X}/{:02X}/{:02X}",
+                     m_current_command, GetPositionValue(), u8(m_status.p), u8(m_status.s));
+      }
       BuildPacket();
 
       ConsumeRxBytes(1);
@@ -659,6 +1440,9 @@ void MagneticCardReader::Update()
 
     ConsumeRxBytes(packet_size + 2);
   }
+
+  if (!processed_enquiry)
+    PollAsyncPrintCompletion();
 }
 
 bool MagneticCardReader::ReceivePacket(std::span<const u8> packet)
@@ -687,6 +1471,17 @@ bool MagneticCardReader::ReceivePacket(std::span<const u8> packet)
 
   const u8 new_command = packet[0];
 
+  INFO_LOG_FMT(
+    SERIALINTERFACE_CARD,
+    "CARD RX: new={:02X} current={:02X} running={} step={} R/P/S={:02X}/{:02X}/{:02X}",
+    new_command,
+    m_current_command,
+    IsRunningCommand(),
+    m_current_step,
+    GetPositionValue(),
+    u8(m_status.p),
+    u8(m_status.s));
+
   if (IsRunningCommand())
   {
     if (new_command == 0x40)  // Cancel.
@@ -694,7 +1489,7 @@ bool MagneticCardReader::ReceivePacket(std::span<const u8> packet)
       INFO_LOG_FMT(SERIALINTERFACE_CARD, "ReceivePacket: Cancelling command: {:02x}",
                    m_current_command);
     }
-    else
+    else if (new_command != 0x7B || m_current_command != 0x7B)
     {
       // What does the real hardware do here ?
       WARN_LOG_FMT(SERIALINTERFACE_CARD,
@@ -703,13 +1498,35 @@ bool MagneticCardReader::ReceivePacket(std::span<const u8> packet)
     }
   }
 
-  m_current_command = new_command;
-
   // Copy the payload.
   // We're skipping the command number and the host's 3 status bytes,
   //  and dropping the END_OF_TEXT and checksum.
-  m_current_packet.resize(packet.size() - 6);
-  std::ranges::copy(packet.subspan(4, m_current_packet.size()), m_current_packet.data());
+  std::vector<u8> new_payload(packet.size() - 6);
+  std::ranges::copy(packet.subspan(4, new_payload.size()), new_payload.data());
+
+  if (new_command == 0x7B && m_card_backend->IsPhysical() &&
+      !m_card_backend->StagePrintCommand(PrintCommand::Image, new_payload))
+  {
+    WARN_LOG_FMT(SERIALINTERFACE_CARD, "SANWA: Rejecting invalid PrintImage chunk");
+    return false;
+  }
+
+  m_current_command = new_command;
+  m_current_packet = std::move(new_payload);
+
+  switch (new_command)
+  {
+  case 0x78:
+  case 0x7A:
+  case 0x7B:
+  case 0x7C:
+  case 0x7D:
+  case 0x7E:
+    LogAndDumpPrintPacket(new_command);
+    break;
+  default:
+    break;
+  }
 
   // TODO: Is this sensible for every command ?
   m_status.SoftReset();
@@ -718,12 +1535,22 @@ bool MagneticCardReader::ReceivePacket(std::span<const u8> packet)
   m_status.s = S::RUNNING_COMMAND;
   m_current_step = 1;
   m_command_payload.clear();
+  m_backend_track_cursor = 0;
+  m_backend_command_prepared = false;
+  m_backend_result_pending = false;
+  m_async_print_completion_armed = false;
+  m_backend_verifying_write = false;
+  m_waiting_message_shown = false;
+  m_waiting_for_physical_blank_card = false;
 
   return true;
 }
 
 void MagneticCardReader::StepStatePerson(DT elapsed_time)
 {
+  if (m_card_backend->IsPhysical())
+    return;
+
   m_time_since_person_moved_card += elapsed_time;
 
   // F-Zero AX: Polls for a card with command 0x20 ReadStatus().
@@ -780,6 +1607,9 @@ void MagneticCardReader::StepStateMachine(DT elapsed_time)
   m_time_since_machine_moved_card += elapsed_time;
 
   if (!IsRunningCommand())
+    return;
+
+  if (m_card_backend->IsPhysical() && !EnsureBackendReady())
     return;
 
   DEBUG_LOG_FMT(SERIALINTERFACE_CARD, "StepStateMachine command: {:02x}", GetCurrentCommand());
@@ -856,6 +1686,16 @@ void MagneticCardReader::StepStateMachine(DT elapsed_time)
 
 void MagneticCardReader::BuildPacket()
 {
+  INFO_LOG_FMT(
+    SERIALINTERFACE_CARD,
+    "CARD TX: cmd={:02X} step={} R/P/S={:02X}/{:02X}/{:02X} payload={}",
+    m_current_command,
+    m_current_step,
+    GetPositionValue(),
+    u8(m_status.p),
+    u8(m_status.s),
+    m_command_payload.size());
+
   // Header and footer add 6 bytes.
   const u8 payload_size = u8(m_command_payload.size() + 6);
 
@@ -931,6 +1771,11 @@ void MagneticCardReader::EjectCard()
   {
     NOTICE_LOG_FMT(SERIALINTERFACE_CARD, "Ejecting card.");
 
+    if (!m_card_backend->IsPhysical())
+    {
+      BackendResponse response;
+      m_card_backend->Eject(&response);
+    }
     ClearCardInMemory();
     MoveCard(R::ENTRY_SLOT);
 
@@ -986,6 +1831,15 @@ void MagneticCardReader::DoState(PointerWrap& p)
 
   p.Do(m_time_since_machine_moved_card);
   p.Do(m_time_since_person_moved_card);
+  p.Do(m_backend_track_cursor);
+  p.Do(m_backend_command_prepared);
+  p.Do(m_backend_result_pending);
+  p.Do(m_async_print_completion_armed);
+  p.Do(m_backend_verifying_write);
+  p.Do(m_waiting_message_shown);
+  p.Do(m_waiting_for_physical_blank_card);
+  p.Do(m_physical_new_card);
+  p.Do(m_physical_dispenser_warning_shown);
 }
 
 }  // namespace MagCard

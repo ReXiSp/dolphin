@@ -259,8 +259,17 @@ add_library(core
   HW/MagCard/C1231BR.h
   HW/MagCard/C1231LR.cpp
   HW/MagCard/C1231LR.h
+  HW/MagCard/CardBackend.h
+  HW/MagCard/FileCardBackend.cpp
+  HW/MagCard/FileCardBackend.h
   HW/MagCard/MagneticCardReader.cpp
   HW/MagCard/MagneticCardReader.h
+  HW/MagCard/SanwaCardProtocol.cpp
+  HW/MagCard/SanwaCardProtocol.h
+  HW/MagCard/SanwaSerialBackend.cpp
+  HW/MagCard/SanwaSerialBackend.h
+  HW/MagCard/SanwaSerialPort.cpp
+  HW/MagCard/SanwaSerialPort.h
   HW/Memmap.cpp
   HW/Memmap.h
   HW/MemoryInterface.cpp

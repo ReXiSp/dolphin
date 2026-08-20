@@ -15,6 +15,7 @@
 #include "Common/MsgHandler.h"
 
 #include "Core/ConfigManager.h"
+#include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/DVD/AMMediaboard.h"
@@ -83,6 +84,16 @@ CSIDevice_AMBaseboard::CSIDevice_AMBaseboard(Core::System& system, SIDevices dev
   // Magnetic Card Reader
   m_mag_card_settings.card_path = File::GetUserPath(D_TRIUSER_IDX);
   m_mag_card_settings.card_name = fmt::format("tricard_{}.bin", SConfig::GetInstance().GetGameID());
+  m_mag_card_settings.use_sanwa_serial = Config::Get(Config::MAIN_TRIFORCE_USE_SANWA_SERIAL);
+  m_mag_card_settings.sanwa_allow_write = Config::Get(Config::MAIN_TRIFORCE_SANWA_ALLOW_WRITE);
+  m_mag_card_settings.sanwa_allow_print = Config::Get(Config::MAIN_TRIFORCE_SANWA_ALLOW_PRINT);
+  m_mag_card_settings.sanwa_serial_port = Config::Get(Config::MAIN_TRIFORCE_SANWA_SERIAL_PORT);
+  m_mag_card_settings.sanwa_baud_rate =
+      static_cast<u32>(std::max(Config::Get(Config::MAIN_TRIFORCE_SANWA_BAUD_RATE), 1));
+  m_mag_card_settings.sanwa_timeout_ms =
+      static_cast<u32>(std::max(Config::Get(Config::MAIN_TRIFORCE_SANWA_TIMEOUT_MS), 1));
+  m_mag_card_settings.sanwa_use_physical_dispenser =
+      Config::Get(Config::MAIN_TRIFORCE_SANWA_USE_PHYSICAL_DISPENSER);
 
   m_io_ports.AddIOAdapter(std::make_unique<Triforce::Common_IOAdapter>(m_system));
 

@@ -396,6 +396,13 @@ extern const std::array<Info<bool>, EMULATED_LOGITECH_MIC_COUNT> MAIN_LOGITECH_M
 extern const std::array<Info<s16>, EMULATED_LOGITECH_MIC_COUNT> MAIN_LOGITECH_MIC_VOLUME_MODIFIER;
 
 extern const Info<std::string> MAIN_TRIFORCE_IP_REDIRECTIONS;
+extern const Info<bool> MAIN_TRIFORCE_USE_SANWA_SERIAL;
+extern const Info<bool> MAIN_TRIFORCE_SANWA_ALLOW_WRITE;
+extern const Info<bool> MAIN_TRIFORCE_SANWA_ALLOW_PRINT;
+extern const Info<std::string> MAIN_TRIFORCE_SANWA_SERIAL_PORT;
+extern const Info<int> MAIN_TRIFORCE_SANWA_BAUD_RATE;
+extern const Info<int> MAIN_TRIFORCE_SANWA_TIMEOUT_MS;
+extern const Info<bool> MAIN_TRIFORCE_SANWA_USE_PHYSICAL_DISPENSER;
 
 // Main.WiimoteAudioRouting
 

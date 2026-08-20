@@ -8,15 +8,18 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 
 #include "Core/HW/Triforce/SerialDevice.h"
+#include "Core/HW/MagCard/CardBackend.h"
 
 namespace MagCard
 {
@@ -24,8 +27,8 @@ namespace MagCard
 class MagneticCardReader : public Triforce::SerialDevice
 {
 public:
-  static constexpr std::size_t TRACK_SIZE = 69;  // A nice amount of data.
-  static constexpr std::size_t NUM_TRACKS = 3;
+  static constexpr std::size_t TRACK_SIZE = CARD_TRACK_SIZE;  // A nice amount of data.
+  static constexpr std::size_t NUM_TRACKS = CARD_TRACK_COUNT;
 
   // This data is not part of the card reader state.
   struct Settings
@@ -35,6 +38,13 @@ public:
 
     bool insert_card_when_possible = true;
     bool report_dispenser_empty = false;
+    bool use_sanwa_serial = false;
+    bool sanwa_allow_write = false;
+    bool sanwa_allow_print = false;
+    std::string sanwa_serial_port;
+    u32 sanwa_baud_rate = 9600;
+    u32 sanwa_timeout_ms = 10000;
+    bool sanwa_use_physical_dispenser = false;
   };
 
   explicit MagneticCardReader(Settings* settings);
@@ -116,6 +126,8 @@ protected:
 
   void StepStateMachine(DT elapsed_time);
   void StepStatePerson(DT elapsed_time);
+  void PollAsyncPrintCompletion();
+  void PollPendingBlankCardCapture();
 
   // This is what actually maps the "R" position value to a number.
   virtual u8 GetPositionValue() = 0;
@@ -124,6 +136,15 @@ protected:
   void SetSError(S error_code);
 
   void ClearCardInMemory();
+
+  bool EnsureBackendReady();
+  bool HandleBackendResult(BackendResult result, const BackendResponse& response,
+                           P error = P::SYSTEM_ERR);
+  void ApplyBackendStatus(const BackendResponse& response);
+  bool StoreBackendTrack(std::size_t track, const BackendResponse& response);
+  void LogAndDumpPrintPacket(u8 command);
+  bool HandlePhysicalPrintCommand(PrintCommand command, std::string_view name,
+                                  bool modifies_card);
 
   // Read/Write with host filesystem.
   void ReadCardFile();
@@ -173,6 +194,15 @@ protected:
   void Command_F0_GetVersion();
 
   Settings* const m_card_settings;
+  std::unique_ptr<CardBackend> m_card_backend;
+
+  enum class BackendInitState : u8
+  {
+    Uninitialized,
+    Ready,
+    Failed,
+  };
+  BackendInitState m_backend_init_state = BackendInitState::Uninitialized;
 
   // R P S values that are sent in every ENQUIRY response.
   Status m_status{};
@@ -187,6 +217,16 @@ protected:
   // The card track data in memory.
   using TrackData = std::optional<std::array<u8, TRACK_SIZE>>;
   std::array<TrackData, NUM_TRACKS> m_card_data;
+
+  std::size_t m_backend_track_cursor = 0;
+  bool m_backend_command_prepared = false;
+  bool m_backend_result_pending = false;
+  bool m_async_print_completion_armed = false;
+  bool m_backend_verifying_write = false;
+  bool m_waiting_message_shown = false;
+  bool m_waiting_for_physical_blank_card = false;
+  bool m_physical_new_card = false;
+  bool m_physical_dispenser_warning_shown = false;
 
   // The parameter data of the command being processed.
   std::vector<u8> m_current_packet;

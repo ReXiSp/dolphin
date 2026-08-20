@@ -700,6 +700,25 @@ static std::string GetDefaultTriforceIPRedirections()
 
 const Info<std::string> MAIN_TRIFORCE_IP_REDIRECTIONS{
     {System::Main, "Core", "TriforceIPRedirections"}, GetDefaultTriforceIPRedirections()};
+const Info<bool> MAIN_TRIFORCE_USE_SANWA_SERIAL{{System::Main, "Core", "TriforceUseAbsS31"},
+                                                false};
+const Info<bool> MAIN_TRIFORCE_SANWA_ALLOW_WRITE{
+    {System::Main, "Core", "TriforceAbsS31AllowWrite"}, false};
+const Info<bool> MAIN_TRIFORCE_SANWA_ALLOW_PRINT{
+    {System::Main, "Core", "TriforceAbsS31AllowPrint"}, false};
+#ifdef _WIN32
+const Info<std::string> MAIN_TRIFORCE_SANWA_SERIAL_PORT{
+    {System::Main, "Core", "TriforceSanwaSerialPort"}, "COM4"};
+#else
+const Info<std::string> MAIN_TRIFORCE_SANWA_SERIAL_PORT{
+    {System::Main, "Core", "TriforceSanwaSerialPort"}, "/dev/ttyUSB0"};
+#endif
+const Info<int> MAIN_TRIFORCE_SANWA_BAUD_RATE{
+    {System::Main, "Core", "TriforceSanwaBaudRate"}, 9600};
+const Info<int> MAIN_TRIFORCE_SANWA_TIMEOUT_MS{
+    {System::Main, "Core", "TriforceSanwaTimeoutMs"}, 10000};
+const Info<bool> MAIN_TRIFORCE_SANWA_USE_PHYSICAL_DISPENSER{
+    {System::Main, "Core", "TriforceSanwaUsePhysicalDispenser"}, false};
 
 // Main.WiimoteAudioRouting
 
